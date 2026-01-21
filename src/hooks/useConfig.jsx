@@ -27,6 +27,17 @@ const defaultConfig = {
     engine_mode: ENGINE_MODES.UNCHOSEN,
     seed_gallery: false
   },
+  video: {
+    upscaler: {
+      enabled: false,
+      quality: 3,
+      scale: 2,
+      target_width: null,
+      target_height: null,
+      sdk_dir: '',
+      dll_path: ''
+    }
+  },
   ui: {
     bottom_panel_hidden: false
   }

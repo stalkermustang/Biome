@@ -90,7 +90,9 @@ const SettingsPanel = () => {
 
     const { host, port } = parseGpuServer(gpuServer)
 
+    const baseConfig = config || {}
     const newConfig = {
+      ...baseConfig,
       gpu_server: {
         host,
         port,
@@ -102,6 +104,7 @@ const SettingsPanel = () => {
         huggingface: huggingfaceKey
       },
       features: {
+        ...(baseConfig.features || {}),
         prompt_sanitizer: promptSanitizer,
         seed_generation: seedGeneration,
         engine_mode: engineMode

@@ -1,0 +1,7 @@
+LIBRARY rtx_video_api_cuda
+EXPORTS
+  rtx_video_api_cuda_create
+  rtx_video_api_cuda_evaluate
+  rtx_video_api_cuda_evaluate_deviceptr
+  rtx_video_api_cuda_evaluate_hostptr
+  rtx_video_api_cuda_shutdown

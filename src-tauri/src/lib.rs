@@ -21,6 +21,7 @@ const STANDALONE_PORT: u16 = 7987;
 
 // Bundled server components (embedded at compile time)
 const SERVER_PY: &str = include_str!("../server-components/server.py");
+const RTX_VIDEO_UPSCALER_PY: &str = include_str!("../server-components/rtx_video_upscaler.py");
 const PYPROJECT_TOML: &str = include_str!("../server-components/pyproject.toml");
 
 /// Engine mode: how the World Engine server should be managed
@@ -98,6 +99,44 @@ pub struct FeaturesConfig {
     pub seed_gallery: bool,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct VideoUpscalerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub quality: u32,
+    #[serde(default)]
+    pub scale: u32,
+    #[serde(default)]
+    pub target_width: Option<u32>,
+    #[serde(default)]
+    pub target_height: Option<u32>,
+    #[serde(default)]
+    pub sdk_dir: String,
+    #[serde(default)]
+    pub dll_path: String,
+}
+
+impl Default for VideoUpscalerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            quality: 3,
+            scale: 2,
+            target_width: None,
+            target_height: None,
+            sdk_dir: String::new(),
+            dll_path: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct VideoConfig {
+    #[serde(default)]
+    pub upscaler: VideoUpscalerConfig,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct UiConfig {
     #[serde(default)]
@@ -111,6 +150,8 @@ pub struct AppConfig {
     pub features: FeaturesConfig,
     #[serde(default)]
     pub ui: UiConfig,
+    #[serde(default)]
+    pub video: VideoConfig,
 }
 
 impl Default for AppConfig {
@@ -133,6 +174,7 @@ impl Default for AppConfig {
                 seed_gallery: false,
             },
             ui: UiConfig::default(),
+            video: VideoConfig::default(),
         }
     }
 }
@@ -530,6 +572,10 @@ async fn setup_server_components(app: tauri::AppHandle) -> Result<String, String
     fs::write(engine_dir.join("server.py"), SERVER_PY)
         .map_err(|e| format!("Failed to write server.py: {}", e))?;
 
+    // Write bundled RTX Video upscaler helper (optional)
+    fs::write(engine_dir.join("rtx_video_upscaler.py"), RTX_VIDEO_UPSCALER_PY)
+        .map_err(|e| format!("Failed to write rtx_video_upscaler.py: {}", e))?;
+
     // Write bundled pyproject.toml
     fs::write(engine_dir.join("pyproject.toml"), PYPROJECT_TOML)
         .map_err(|e| format!("Failed to write pyproject.toml: {}", e))?;
@@ -621,6 +667,7 @@ fn unpack_server_files_inner(app: &tauri::AppHandle, force: bool) -> Result<Stri
     fs::create_dir_all(&engine_dir).map_err(|e| format!("Failed to create engine dir: {}", e))?;
 
     let server_py_path = engine_dir.join("server.py");
+    let upscaler_py_path = engine_dir.join("rtx_video_upscaler.py");
     let pyproject_path = engine_dir.join("pyproject.toml");
 
     let mut unpacked = Vec::new();
@@ -630,6 +677,12 @@ fn unpack_server_files_inner(app: &tauri::AppHandle, force: bool) -> Result<Stri
         fs::write(&server_py_path, SERVER_PY)
             .map_err(|e| format!("Failed to write server.py: {}", e))?;
         unpacked.push("server.py");
+    }
+
+    if force || !upscaler_py_path.exists() {
+        fs::write(&upscaler_py_path, RTX_VIDEO_UPSCALER_PY)
+            .map_err(|e| format!("Failed to write rtx_video_upscaler.py: {}", e))?;
+        unpacked.push("rtx_video_upscaler.py");
     }
 
     if force || !pyproject_path.exists() {
@@ -982,6 +1035,33 @@ async fn start_engine_server(app: tauri::AppHandle, port: u16) -> Result<String,
         cmd.env("HUGGING_FACE_HUB_TOKEN", &token);
     } else {
         println!("[ENGINE] Warning: No HuggingFace token configured");
+    }
+
+    // Optional RTX Video SDK upscaler configuration
+    let upscaler = &config.video.upscaler;
+    cmd.env(
+        "RTX_VIDEO_UPSCALE",
+        if upscaler.enabled { "1" } else { "0" },
+    );
+    cmd.env("RTX_VIDEO_UPSCALE_QUALITY", upscaler.quality.to_string());
+    cmd.env("RTX_VIDEO_UPSCALE_SCALE", upscaler.scale.to_string());
+    if let Some(width) = upscaler.target_width {
+        cmd.env("RTX_VIDEO_UPSCALE_WIDTH", width.to_string());
+    }
+    if let Some(height) = upscaler.target_height {
+        cmd.env("RTX_VIDEO_UPSCALE_HEIGHT", height.to_string());
+    }
+    if !upscaler.sdk_dir.is_empty() {
+        cmd.env("RTX_VIDEO_SDK_DIR", &upscaler.sdk_dir);
+    }
+    if !upscaler.dll_path.is_empty() {
+        cmd.env("RTX_VIDEO_API_DLL", &upscaler.dll_path);
+    }
+    if upscaler.enabled {
+        println!(
+            "[ENGINE] RTX Video upscaler enabled (quality={}, scale={})",
+            upscaler.quality, upscaler.scale
+        );
     }
 
     let mut child = cmd

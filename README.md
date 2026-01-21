@@ -21,6 +21,10 @@ npm run tauri dev
 npm run tauri build
 ```
 
+## Optional: RTX Video Upscaling (Windows)
+
+See `docs/rtx-video-upscaling.md` for RTX Video SDK (VSR) setup and build steps.
+
 ## Releases
 
 To trigger a new release build:

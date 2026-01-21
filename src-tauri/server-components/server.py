@@ -18,6 +18,7 @@ import base64
 import io
 import json
 import logging
+import os
 import time
 import urllib.request
 from contextlib import asynccontextmanager
@@ -73,6 +74,9 @@ N_FRAMES = 4096
 DEVICE = "cuda"
 JPEG_QUALITY = 85
 
+# RTX Video SDK Upscaler (optional, Windows + NVIDIA RTX GPU)
+UPSCALE_ENV_ENABLED = os.getenv("RTX_VIDEO_UPSCALE", "0")
+
 BUTTON_CODES = {}
 # A-Z keys
 for i in range(65, 91):
@@ -117,6 +121,41 @@ seed_frame = None
 CtrlInput = None
 current_prompt = DEFAULT_PROMPT
 engine_warmed_up = False
+upscaler = None
+
+
+def init_upscaler():
+    """Initialize RTX Video SDK upscaler if enabled via env."""
+    global upscaler
+    if UPSCALE_ENV_ENABLED.strip().lower() in ("0", "", "false", "no", "off"):
+        logger.info("[UPSCALE] RTX Video upscaler disabled (RTX_VIDEO_UPSCALE=0)")
+        return
+    try:
+        from rtx_video_upscaler import create_upscaler_from_env
+
+        upscaler = create_upscaler_from_env(logger=logger)
+        if upscaler is None:
+            logger.info("[UPSCALE] RTX Video upscaler not initialized")
+        else:
+            logger.info("[UPSCALE] RTX Video upscaler ready")
+    except Exception as e:
+        logger.warning(f"[UPSCALE] RTX Video upscaler unavailable: {e}")
+        upscaler = None
+
+
+def apply_upscale(frame: torch.Tensor):
+    """Apply RTX Video upscaler if available; returns (frame, upscale_ms)."""
+    global upscaler
+    if upscaler is None:
+        return frame, 0.0
+    try:
+        t0 = time.perf_counter()
+        out = upscaler.upscale(frame)
+        return out, (time.perf_counter() - t0) * 1000
+    except Exception as e:
+        logger.warning(f"[UPSCALE] Upscale failed, disabling: {e}")
+        upscaler = None
+        return frame, 0.0
 
 
 def load_seed_from_base64(base64_data: str, target_size: tuple[int, int] = (360, 640)) -> torch.Tensor:
@@ -208,6 +247,9 @@ def load_engine():
     logger.info("SERVER READY - Waiting for WebSocket connections on /ws")
     logger.info("         (Client must send set_initial_seed with base64 data)")
     logger.info("=" * 60)
+
+    # Optional RTX Video SDK upscaler
+    init_upscaler()
 
 
 # ============================================================================
@@ -403,7 +445,8 @@ async def websocket_endpoint(websocket: WebSocket):
         await asyncio.to_thread(engine.append_frame, seed_frame)
 
         # Send initial frame so client has something to display
-        jpeg = await asyncio.to_thread(frame_to_jpeg, seed_frame)
+        display_frame, upscale_ms = apply_upscale(seed_frame)
+        jpeg = await asyncio.to_thread(frame_to_jpeg, display_frame)
         await send_json(
             {
                 "type": "frame",
@@ -411,6 +454,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 "frame_id": 0,
                 "client_ts": 0,
                 "gen_ms": 0,
+                "upscale_ms": upscale_ms,
             }
         )
 
@@ -535,9 +579,16 @@ async def websocket_endpoint(websocket: WebSocket):
 
                     ctrl = CtrlInput(button=buttons, mouse=(mouse_dx, mouse_dy))
 
-                    t0 = time.perf_counter()
-                    frame = await asyncio.to_thread(engine.gen_frame, ctrl=ctrl)
-                    gen_time = (time.perf_counter() - t0) * 1000
+                    def generate_with_upscale():
+                        t0 = time.perf_counter()
+                        generated = engine.gen_frame(ctrl=ctrl)
+                        gen_ms = (time.perf_counter() - t0) * 1000
+                        upscaled, upscale_ms = apply_upscale(generated)
+                        return upscaled, gen_ms, upscale_ms
+
+                    frame, gen_time, upscale_ms = await asyncio.to_thread(
+                        generate_with_upscale
+                    )
 
                     session.frame_count += 1
 
@@ -550,6 +601,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             "frame_id": session.frame_count,
                             "client_ts": client_ts,
                             "gen_ms": gen_time,
+                            "upscale_ms": upscale_ms,
                         }
                     )
 
