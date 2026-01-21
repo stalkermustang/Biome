@@ -18,10 +18,12 @@ import base64
 import io
 import json
 import logging
+import os
 import time
 import urllib.request
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import Optional
 
 logging.basicConfig(
     level=logging.INFO,
@@ -72,6 +74,11 @@ QUANT = "w8a8"
 N_FRAMES = 4096
 DEVICE = "cuda"
 JPEG_QUALITY = 85
+STREAMING_TRANSPORT = os.getenv("BIOME_STREAM_TRANSPORT", "jpeg").lower()
+STREAMING_URL = os.getenv("BIOME_STREAM_URL", "http://localhost:7987/stream.m3u8")
+RTX_SR_TARGET_WIDTH = int(os.getenv("BIOME_RTX_SR_TARGET_WIDTH", "1280"))
+RTX_SR_TARGET_HEIGHT = int(os.getenv("BIOME_RTX_SR_TARGET_HEIGHT", "720"))
+JPEG_FALLBACK_ENABLED = os.getenv("BIOME_JPEG_FALLBACK", "1") == "1"
 
 BUTTON_CODES = {}
 # A-Z keys
@@ -225,6 +232,67 @@ def frame_to_jpeg(frame: torch.Tensor, quality: int = JPEG_QUALITY) -> bytes:
     return buf.getvalue()
 
 
+@dataclass
+class VideoStreamInfo:
+    transport: str
+    url: Optional[str]
+    codec: str
+    width: int
+    height: int
+
+
+class VideoStreamSession:
+    def __init__(self, transport: str):
+        self.transport = transport
+        self.encoder = None
+        self.stream_info: Optional[VideoStreamInfo] = None
+
+    def start(self, seed_frame: torch.Tensor) -> Optional[VideoStreamInfo]:
+        try:
+            from rtx_sr_encoder import RtxSrEncoder, StreamConfig, is_available
+        except Exception as exc:
+            logger.warning("RTX SR encoder unavailable (%s).", exc)
+            return None
+        if not is_available:
+            logger.warning("RTX SR encoder extension not built.")
+            return None
+
+        config = StreamConfig(
+            target_width=RTX_SR_TARGET_WIDTH,
+            target_height=RTX_SR_TARGET_HEIGHT,
+            transport=self.transport,
+            output_url=STREAMING_URL,
+        )
+        try:
+            self.encoder = RtxSrEncoder(config)
+        except Exception as exc:
+            logger.warning("Failed to initialize RTX SR encoder (%s).", exc)
+            return None
+        stream_info = self.encoder.start()
+        self.stream_info = VideoStreamInfo(
+            transport=stream_info.transport,
+            url=stream_info.url,
+            codec=stream_info.codec,
+            width=stream_info.width,
+            height=stream_info.height,
+        )
+        self.encoder.submit_frame(seed_frame)
+        return self.stream_info
+
+    def submit_frame(self, frame: torch.Tensor) -> None:
+        if not self.encoder:
+            return
+        try:
+            self.encoder.submit_frame(frame)
+        except Exception as exc:
+            logger.error("RTX SR submit failed (%s). Falling back to JPEG.", exc)
+            self.stream_info = None
+
+    def reset(self) -> None:
+        if self.encoder and hasattr(self.encoder, "reset"):
+            self.encoder.reset()
+
+
 # ============================================================================
 # Session Management
 # ============================================================================
@@ -285,6 +353,8 @@ async def websocket_endpoint(websocket: WebSocket):
         Server -> Client:
             {"type": "status", "code": str}
             {"type": "frame", "data": base64_jpeg, "frame_id": int, "client_ts": float, "gen_ms": float}
+            {"type": "stream", "transport": "webrtc|mse", "url": str, "codec": str, "width": int, "height": int}
+            {"type": "stats", "gentime": float, "frame": int}
             {"type": "error", "message": str}
 
         Client -> Server:
@@ -299,6 +369,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
     await websocket.accept()
     session = Session()
+    stream_session = VideoStreamSession(STREAMING_TRANSPORT) if STREAMING_TRANSPORT != "jpeg" else None
 
     async def send_json(data: dict):
         await websocket.send_text(json.dumps(data))
@@ -307,6 +378,8 @@ async def websocket_endpoint(websocket: WebSocket):
         await asyncio.to_thread(engine.reset)
         await asyncio.to_thread(engine.append_frame, seed_frame)
         await asyncio.to_thread(engine.set_prompt, current_prompt)
+        if stream_session:
+            await asyncio.to_thread(stream_session.reset)
         session.frame_count = 0
         await send_json({"type": "status", "code": Status.RESET})
         logger.info(f"[{client_host}] Engine Reset")
@@ -401,18 +474,44 @@ async def websocket_endpoint(websocket: WebSocket):
 
         logger.info(f"[{client_host}] Calling append_frame...")
         await asyncio.to_thread(engine.append_frame, seed_frame)
+        stream_info = None
+        if stream_session:
+            stream_info = await asyncio.to_thread(stream_session.start, seed_frame)
+            if stream_info:
+                await send_json(
+                    {
+                        "type": "stream",
+                        "transport": stream_info.transport,
+                        "url": stream_info.url,
+                        "codec": stream_info.codec,
+                        "width": stream_info.width,
+                        "height": stream_info.height,
+                    }
+                )
+                logger.info(
+                    f"[{client_host}] Streaming via {stream_info.transport} ({stream_info.codec})"
+                )
+            elif not JPEG_FALLBACK_ENABLED:
+                await send_json(
+                    {
+                        "type": "error",
+                        "message": "RTX SR streaming unavailable and JPEG fallback disabled",
+                    }
+                )
+                return
 
-        # Send initial frame so client has something to display
-        jpeg = await asyncio.to_thread(frame_to_jpeg, seed_frame)
-        await send_json(
-            {
-                "type": "frame",
-                "data": base64.b64encode(jpeg).decode("ascii"),
-                "frame_id": 0,
-                "client_ts": 0,
-                "gen_ms": 0,
-            }
-        )
+        # Send initial frame so client has something to display (JPEG fallback)
+        if not stream_info:
+            jpeg = await asyncio.to_thread(frame_to_jpeg, seed_frame)
+            await send_json(
+                {
+                    "type": "frame",
+                    "data": base64.b64encode(jpeg).decode("ascii"),
+                    "frame_id": 0,
+                    "client_ts": 0,
+                    "gen_ms": 0,
+                }
+            )
 
         await send_json({"type": "status", "code": Status.READY})
         logger.info(f"[{client_host}] Ready for game loop")
@@ -541,17 +640,28 @@ async def websocket_endpoint(websocket: WebSocket):
 
                     session.frame_count += 1
 
-                    # Encode and send frame with timing info
-                    jpeg = await asyncio.to_thread(frame_to_jpeg, frame)
-                    await send_json(
-                        {
-                            "type": "frame",
-                            "data": base64.b64encode(jpeg).decode("ascii"),
-                            "frame_id": session.frame_count,
-                            "client_ts": client_ts,
-                            "gen_ms": gen_time,
-                        }
-                    )
+                    if stream_session and stream_session.stream_info:
+                        await asyncio.to_thread(stream_session.submit_frame, frame)
+                        await send_json(
+                            {
+                                "type": "stats",
+                                "gentime": gen_time,
+                                "frame": session.frame_count,
+                                "client_ts": client_ts,
+                            }
+                        )
+                    else:
+                        # Encode and send frame with timing info (JPEG fallback)
+                        jpeg = await asyncio.to_thread(frame_to_jpeg, frame)
+                        await send_json(
+                            {
+                                "type": "frame",
+                                "data": base64.b64encode(jpeg).decode("ascii"),
+                                "frame_id": session.frame_count,
+                                "client_ts": client_ts,
+                                "gen_ms": gen_time,
+                            }
+                        )
 
                     # Logging
                     if session.frame_count % 60 == 0:

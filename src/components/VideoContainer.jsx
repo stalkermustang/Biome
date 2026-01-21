@@ -17,8 +17,11 @@ const VideoContainer = () => {
     isPaused,
     settingsOpen,
     isVideoReady,
+    isUsingVideoStream,
     registerContainerRef,
     registerCanvasRef,
+    registerVideoRef,
+    handleVideoReady,
     handleContainerClick,
     isPointerLocked,
     engineError,
@@ -32,6 +35,7 @@ const VideoContainer = () => {
 
   const containerRef = useRef(null)
   const canvasRef = useRef(null)
+  const videoRef = useRef(null)
 
   useEffect(() => {
     if (containerRef.current) {
@@ -46,6 +50,14 @@ const VideoContainer = () => {
       registerCanvasRef(element)
     },
     [registerCanvasRef]
+  )
+
+  const handleVideoRef = useCallback(
+    (element) => {
+      videoRef.current = element
+      registerVideoRef(element)
+    },
+    [registerVideoRef]
   )
 
   const containerClasses = [
@@ -79,8 +91,19 @@ const VideoContainer = () => {
       <div className="video-container-inner">
         {!showMedia && <PortalBackgrounds />}
 
-        {/* Canvas for WebSocket base64 frames */}
-        <canvas ref={handleCanvasRef} width={1280} height={720} className="streaming-frame" style={mediaStyle} />
+        {isUsingVideoStream ? (
+          <video
+            ref={handleVideoRef}
+            className="streaming-frame"
+            style={mediaStyle}
+            muted
+            autoPlay
+            playsInline
+            onCanPlay={handleVideoReady}
+          />
+        ) : (
+          <canvas ref={handleCanvasRef} width={1280} height={720} className="streaming-frame" style={mediaStyle} />
+        )}
 
         <PauseOverlay isActive={settingsOpen && isStreaming && !isShuttingDown} />
         <ConnectionLostOverlay />

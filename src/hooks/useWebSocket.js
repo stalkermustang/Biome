@@ -11,6 +11,9 @@ export const useWebSocket = () => {
   const [genTime, setGenTime] = useState(null)
   const [isReady, setIsReady] = useState(false)
   const [statusCode, setStatusCode] = useState(null)
+  const [streamInfo, setStreamInfo] = useState(null)
+  const [webrtcOffer, setWebrtcOffer] = useState(null)
+  const [webrtcIceCandidates, setWebrtcIceCandidates] = useState([])
 
   const wsRef = useRef(null)
   const isConnectingRef = useRef(false)
@@ -33,6 +36,9 @@ export const useWebSocket = () => {
     setConnectionState('connecting')
     setError(null)
     setStatusCode(null)
+    setStreamInfo(null)
+    setWebrtcOffer(null)
+    setWebrtcIceCandidates([])
 
     // Build WebSocket URL from endpoint
     let wsUrl
@@ -75,8 +81,27 @@ export const useWebSocket = () => {
           case 'frame':
             setFrame(msg.data)
             setFrameId(msg.frame_id)
+            setStreamInfo(null)
             if (msg.gen_ms) {
               setGenTime(Math.round(msg.gen_ms))
+            }
+            break
+          case 'stream':
+            setStreamInfo({
+              transport: msg.transport,
+              url: msg.url,
+              codec: msg.codec,
+              width: msg.width,
+              height: msg.height
+            })
+            setFrame(null)
+            break
+          case 'webrtc_offer':
+            setWebrtcOffer(msg.sdp)
+            break
+          case 'webrtc_ice':
+            if (msg.candidate) {
+              setWebrtcIceCandidates((prev) => [...prev, msg.candidate])
             }
             break
 
@@ -118,6 +143,9 @@ export const useWebSocket = () => {
       setConnectionState('disconnected')
       setIsReady(false)
       setStatusCode(null)
+      setStreamInfo(null)
+      setWebrtcOffer(null)
+      setWebrtcIceCandidates([])
     }
   }, [])
 
@@ -134,6 +162,9 @@ export const useWebSocket = () => {
     setError(null)
     setGenTime(null)
     setStatusCode(null)
+    setStreamInfo(null)
+    setWebrtcOffer(null)
+    setWebrtcIceCandidates([])
   }, [])
 
   const sendControl = useCallback((buttons = [], mouseDx = 0, mouseDy = 0) => {
@@ -186,6 +217,18 @@ export const useWebSocket = () => {
     }
   }, [])
 
+  const sendWebrtcAnswer = useCallback((sdp) => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'webrtc_answer', sdp }))
+    }
+  }, [])
+
+  const sendWebrtcIce = useCallback((candidate) => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'webrtc_ice', candidate }))
+    }
+  }, [])
+
   useEffect(() => {
     return () => {
       disconnect()
@@ -199,6 +242,9 @@ export const useWebSocket = () => {
     frame,
     frameId,
     genTime,
+    streamInfo,
+    webrtcOffer,
+    webrtcIceCandidates,
     connect,
     disconnect,
     sendControl,
@@ -207,6 +253,8 @@ export const useWebSocket = () => {
     sendPromptWithSeed,
     sendInitialSeed,
     reset,
+    sendWebrtcAnswer,
+    sendWebrtcIce,
     isConnected: connectionState === 'connected',
     isReady,
     isLoading: connectionState === 'connecting' || (connectionState === 'connected' && !isReady)
