@@ -20,6 +20,9 @@ export const StreamingProvider = ({ children }) => {
   const { state, states, transitionTo, shutdown, isConnected: portalConnected } = usePortal()
   const containerRef = useRef(null)
   const canvasRef = useRef(null)
+  const videoRef = useRef(null)
+  const peerConnectionRef = useRef(null)
+  const webrtcIceCursorRef = useRef(0)
 
   const {
     config,
@@ -54,6 +57,9 @@ export const StreamingProvider = ({ children }) => {
     frame,
     frameId,
     genTime,
+    streamInfo,
+    webrtcOffer,
+    webrtcIceCandidates,
     connect,
     disconnect,
     sendControl,
@@ -62,6 +68,8 @@ export const StreamingProvider = ({ children }) => {
     sendPromptWithSeed,
     sendInitialSeed,
     reset,
+    sendWebrtcAnswer,
+    sendWebrtcIce,
     isConnected,
     isReady,
     isLoading
@@ -79,6 +87,7 @@ export const StreamingProvider = ({ children }) => {
   const [engineError, setEngineError] = useState(null)
   const [endpointUrl, setEndpointUrl] = useState(null)
   const [canvasReady, setCanvasReady] = useState(false)
+  const [videoReady, setVideoReady] = useState(false)
 
   const wasConnectingOrConnectedRef = useRef(false)
   const hadErrorRef = useRef(false)
@@ -86,7 +95,9 @@ export const StreamingProvider = ({ children }) => {
   const lastFpsUpdateRef = useRef(performance.now())
   const inputLoopRef = useRef(null)
 
+  const isUsingVideoStream = !!streamInfo && streamInfo.transport !== 'jpeg'
   const hasReceivedFrame = frame !== null
+  const hasReceivedMedia = isUsingVideoStream ? videoReady : hasReceivedFrame && canvasReady
   const isStreaming = state === states.STREAMING
   const inputEnabled = isStreaming && isReady && !isPaused && !settingsOpen
   const canUnpause = pauseElapsedMs >= UNLOCK_DELAY_MS
@@ -324,11 +335,11 @@ export const StreamingProvider = ({ children }) => {
 
   // State transitions
   useEffect(() => {
-    if (state === states.WARM && hasReceivedFrame && canvasReady) {
-      log.info('First frame received - transitioning to HOT')
+    if (state === states.WARM && hasReceivedMedia) {
+      log.info('First media received - transitioning to HOT')
       transitionTo(states.HOT)
     }
-  }, [state, states.WARM, states.HOT, hasReceivedFrame, canvasReady, transitionTo])
+  }, [state, states.WARM, states.HOT, hasReceivedMedia, transitionTo])
 
   useEffect(() => {
     if (state === states.HOT && portalConnected && isReady) {
@@ -410,8 +421,93 @@ export const StreamingProvider = ({ children }) => {
     }
   }, [connectionState, state, states.HOT, states.STREAMING, states.COLD])
 
+  // Configure video playback when a stream is available
+  useEffect(() => {
+    setVideoReady(false)
+
+    if (!isUsingVideoStream) {
+      if (videoRef.current) {
+        videoRef.current.pause?.()
+        videoRef.current.removeAttribute('src')
+        videoRef.current.srcObject = null
+        videoRef.current.load?.()
+      }
+      if (peerConnectionRef.current) {
+        peerConnectionRef.current.close()
+        peerConnectionRef.current = null
+      }
+      webrtcIceCursorRef.current = 0
+      return
+    }
+
+    if (!streamInfo || !videoRef.current) return
+
+    if (streamInfo.transport === 'mse' && streamInfo.url) {
+      videoRef.current.src = streamInfo.url
+      videoRef.current.play().catch(() => {})
+    }
+    webrtcIceCursorRef.current = 0
+  }, [isUsingVideoStream, streamInfo])
+
+  useEffect(() => {
+    if (!streamInfo || streamInfo.transport !== 'webrtc') return
+    if (peerConnectionRef.current) return
+
+    const peerConnection = new RTCPeerConnection()
+    peerConnectionRef.current = peerConnection
+
+    peerConnection.ontrack = (event) => {
+      if (videoRef.current) {
+        videoRef.current.srcObject = event.streams[0]
+        videoRef.current.play().catch(() => {})
+      }
+    }
+
+    peerConnection.onicecandidate = (event) => {
+      if (event.candidate) {
+        sendWebrtcIce(event.candidate)
+      }
+    }
+  }, [streamInfo, sendWebrtcIce])
+
+  useEffect(() => {
+    if (!streamInfo || streamInfo.transport !== 'webrtc') return
+    if (!webrtcOffer || !peerConnectionRef.current) return
+
+    const applyOffer = async () => {
+      const peerConnection = peerConnectionRef.current
+      if (!peerConnection) return
+      await peerConnection.setRemoteDescription({ type: 'offer', sdp: webrtcOffer })
+      const answer = await peerConnection.createAnswer()
+      await peerConnection.setLocalDescription(answer)
+      if (answer.sdp) {
+        sendWebrtcAnswer(answer.sdp)
+      }
+    }
+
+    applyOffer().catch((err) => {
+      log.error('Failed to apply WebRTC offer:', err)
+    })
+  }, [streamInfo, webrtcOffer, sendWebrtcAnswer])
+
+  useEffect(() => {
+    if (!streamInfo || streamInfo.transport !== 'webrtc') return
+    if (!peerConnectionRef.current) return
+    if (webrtcIceCursorRef.current >= webrtcIceCandidates.length) return
+
+    const peerConnection = peerConnectionRef.current
+    const pendingCandidates = webrtcIceCandidates.slice(webrtcIceCursorRef.current)
+    webrtcIceCursorRef.current = webrtcIceCandidates.length
+    pendingCandidates.forEach((candidate) => {
+      peerConnection.addIceCandidate(candidate).catch((err) => {
+        log.error('Failed to apply ICE candidate:', err)
+      })
+    })
+  }, [streamInfo, webrtcIceCandidates])
+
   // Render frames to canvas
   useEffect(() => {
+    if (isUsingVideoStream) return
     if (!frame || !canvasRef.current || !canvasReady) return
 
     const canvas = canvasRef.current
@@ -435,7 +531,7 @@ export const StreamingProvider = ({ children }) => {
       ctx.drawImage(img, 0, 0)
     }
     img.src = `data:image/jpeg;base64,${frame}`
-  }, [frame, canvasReady])
+  }, [frame, canvasReady, isUsingVideoStream])
 
   // Input loop at 60hz
   useEffect(() => {
@@ -467,6 +563,12 @@ export const StreamingProvider = ({ children }) => {
   const registerCanvasRef = useCallback((element) => {
     canvasRef.current = element
     setCanvasReady(!!element)
+  }, [])
+  const registerVideoRef = useCallback((element) => {
+    videoRef.current = element
+  }, [])
+  const handleVideoReady = useCallback(() => {
+    setVideoReady(true)
   }, [])
 
   const handleContainerClick = useCallback(() => {
@@ -549,7 +651,8 @@ export const StreamingProvider = ({ children }) => {
     connectionLost,
     error,
     isConnected,
-    isVideoReady: hasReceivedFrame && canvasReady,
+    isVideoReady: isUsingVideoStream ? videoReady : hasReceivedFrame && canvasReady,
+    isUsingVideoStream,
     isReady,
     isLoading,
     isStreaming,
@@ -620,7 +723,8 @@ export const StreamingProvider = ({ children }) => {
     exitPointerLock,
     registerContainerRef,
     registerCanvasRef,
-    registerVideoRef: () => {},
+    registerVideoRef,
+    handleVideoReady,
     handleContainerClick
   }
 
